@@ -88,9 +88,23 @@ def retrieve_dense(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any]
         n_results=top_k,
         include=["documents", "metadatas", "distances"]
     )
-    # Lưu ý: distances trong ChromaDB cosine = 1 - similarity
-    # Score = 1 - distance
-    return results
+    
+    # Format results into proper structure
+    formatted_results = []
+    documents = results.get("documents", [[]])[0]
+    metadatas = results.get("metadatas", [[]])[0]
+    distances = results.get("distances", [[]])[0]
+    
+    for doc, meta, distance in zip(documents, metadatas, distances):
+        # ChromaDB cosine distance: 1 - similarity, so score = 1 - distance
+        score = 1 - distance
+        formatted_results.append({
+            "text": doc,
+            "metadata": meta,
+            "score": score
+        })
+    
+    return formatted_results
 
 
 # =============================================================================
@@ -104,26 +118,40 @@ def retrieve_sparse(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any
 
     Mạnh ở: exact term, mã lỗi, tên riêng (ví dụ: "ERR-403", "P1", "refund")
     Hay hụt: câu hỏi paraphrase, đồng nghĩa
-
-    TODO Sprint 3 (nếu chọn hybrid):
-    1. Cài rank_bm25: pip install rank-bm25
-    2. Load tất cả chunks từ ChromaDB (hoặc rebuild từ docs)
-    3. Tokenize và tạo BM25Index
-    4. Query và trả về top_k kết quả
-
-    Gợi ý:
-        from rank_bm25 import BM25Okapi
-        corpus = [chunk["text"] for chunk in all_chunks]
-        tokenized_corpus = [doc.lower().split() for doc in corpus]
-        bm25 = BM25Okapi(tokenized_corpus)
-        tokenized_query = query.lower().split()
-        scores = bm25.get_scores(tokenized_query)
-        top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
     """
-    # TODO Sprint 3: Implement BM25 search
-    # Tạm thời return empty list
-    print("[retrieve_sparse] Chưa implement — Sprint 3")
-    return []
+    from rank_bm25 import BM25Okapi
+    import chromadb
+    from index import CHROMA_DB_DIR
+    
+    # Load all chunks từ ChromaDB
+    client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
+    collection = client.get_collection("rag_lab")
+    all_results = collection.get(include=["documents", "metadatas"])
+    
+    documents = all_results.get("documents", [])
+    metadatas = all_results.get("metadatas", [])
+    
+    # Create BM25 index
+    tokenized_corpus = [doc.lower().split() for doc in documents]
+    bm25 = BM25Okapi(tokenized_corpus)
+    
+    # Score query
+    tokenized_query = query.lower().split()
+    scores = bm25.get_scores(tokenized_query)
+    
+    # Get top_k by score
+    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+    
+    # Format results
+    results = []
+    for idx in top_indices:
+        results.append({
+            "text": documents[idx],
+            "metadata": metadatas[idx],
+            "score": float(scores[idx])
+        })
+    
+    return results
 
 
 # =============================================================================
@@ -141,28 +169,48 @@ def retrieve_hybrid(
 
     Mạnh ở: giữ được cả nghĩa (dense) lẫn keyword chính xác (sparse)
     Phù hợp khi: corpus lẫn lộn ngôn ngữ tự nhiên và tên riêng/mã lỗi/điều khoản
-
-    Args:
-        dense_weight: Trọng số cho dense score (0-1)
-        sparse_weight: Trọng số cho sparse score (0-1)
-
-    TODO Sprint 3 (nếu chọn hybrid):
-    1. Chạy retrieve_dense() → dense_results
-    2. Chạy retrieve_sparse() → sparse_results
-    3. Merge bằng RRF:
-       RRF_score(doc) = dense_weight * (1 / (60 + dense_rank)) +
-                        sparse_weight * (1 / (60 + sparse_rank))
-       60 là hằng số RRF tiêu chuẩn
-    4. Sort theo RRF score giảm dần, trả về top_k
-
-    Khi nào dùng hybrid (từ slide):
-    - Corpus có cả câu tự nhiên VÀ tên riêng, mã lỗi, điều khoản
-    - Query như "Approval Matrix" khi doc đổi tên thành "Access Control SOP"
     """
-    # TODO Sprint 3: Implement hybrid RRF
-    # Tạm thời fallback về dense
-    print("[retrieve_hybrid] Chưa implement RRF — fallback về dense")
-    return retrieve_dense(query, top_k)
+    # Get dense and sparse results
+    dense_results = retrieve_dense(query, top_k=top_k)
+    sparse_results = retrieve_sparse(query, top_k=top_k)
+    
+    # Create mapping by text identity to avoid duplicates
+    combined = {}
+    
+    # Add dense results
+    for dense_rank, result in enumerate(dense_results):
+        text_key = result["text"][:100]  # Use text prefix as unique key
+        combined[text_key] = {
+            "result": result,
+            "dense_rank": dense_rank,
+            "sparse_rank": None
+        }
+    
+    # Add sparse results, update if exists
+    for sparse_rank, result in enumerate(sparse_results):
+        text_key = result["text"][:100]
+        if text_key in combined:
+            combined[text_key]["sparse_rank"] = sparse_rank
+        else:
+            combined[text_key] = {
+                "result": result,
+                "dense_rank": None,
+                "sparse_rank": sparse_rank
+            }
+    
+    # Calculate RRF scores
+    scored_results = []
+    for text_key, data in combined.items():
+        rrf_score = 0
+        if data["dense_rank"] is not None:
+            rrf_score += dense_weight / (60 + data["dense_rank"])
+        if data["sparse_rank"] is not None:
+            rrf_score += sparse_weight / (60 + data["sparse_rank"])
+        scored_results.append((rrf_score, data["result"]))
+    
+    # Sort by RRF score and return top_k
+    scored_results.sort(key=lambda x: x[0], reverse=True)
+    return [result for _, result in scored_results[:top_k]]
 
 
 # =============================================================================
@@ -179,30 +227,24 @@ def rerank(
     Rerank các candidate chunks bằng cross-encoder.
 
     Cross-encoder: chấm lại "chunk nào thực sự trả lời câu hỏi này?"
-    MMR (Maximal Marginal Relevance): giữ relevance nhưng giảm trùng lặp
-
-    Funnel logic (từ slide):
-      Search rộng (top-20) → Rerank (top-6) → Select (top-3)
-
-    TODO Sprint 3 (nếu chọn rerank):
-    Option A — Cross-encoder:
-        from sentence_transformers import CrossEncoder
-        model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
-        pairs = [[query, chunk["text"]] for chunk in candidates]
-        scores = model.predict(pairs)
-        ranked = sorted(zip(candidates, scores), key=lambda x: x[1], reverse=True)
-        return [chunk for chunk, _ in ranked[:top_k]]
-
-    Option B — Rerank bằng LLM (đơn giản hơn nhưng tốn token):
-        Gửi list chunks cho LLM, yêu cầu chọn top_k relevant nhất
-
-    Khi nào dùng rerank:
-    - Dense/hybrid trả về nhiều chunk nhưng có noise
-    - Muốn chắc chắn chỉ 3-5 chunk tốt nhất vào prompt
     """
-    # TODO Sprint 3: Implement rerank
-    # Tạm thời trả về top_k đầu tiên (không rerank)
-    return candidates[:top_k]
+    from sentence_transformers import CrossEncoder
+    
+    # Load cross-encoder model
+    model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+    
+    # Create pairs for scoring
+    pairs = [[query, chunk["text"]] for chunk in candidates]
+    
+    # Get scores from cross-encoder
+    scores = model.predict(pairs)
+    
+    # Combine with candidates and sort
+    scored_candidates = [(candidates[i], scores[i]) for i in range(len(candidates))]
+    ranked = sorted(scored_candidates, key=lambda x: x[1], reverse=True)
+    
+    # Return top_k
+    return [chunk for chunk, _ in ranked[:top_k]]
 
 
 # =============================================================================
@@ -327,10 +369,16 @@ def call_llm(prompt: str) -> str:
 
     Lưu ý: Dùng temperature=0 hoặc thấp để output ổn định cho evaluation.
     """
-    raise NotImplementedError(
-        "TODO Sprint 2: Implement call_llm().\n"
-        "Chọn Option A (OpenAI) hoặc Option B (Gemini) trong TODO comment."
+    from openai import OpenAI
+    
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    response = client.chat.completions.create(
+        model=LLM_MODEL,
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0,
+        max_tokens=512,
     )
+    return response.choices[0].message.content
 
 
 def rag_answer(
