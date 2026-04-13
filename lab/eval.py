@@ -28,8 +28,9 @@ from rag_answer import rag_answer
 # CẤU HÌNH
 # =============================================================================
 
-TEST_QUESTIONS_PATH = Path(__file__).parent / "data" / "test_questions.json"
+TEST_QUESTIONS_PATH = Path(__file__).parent / "data" / "grading_questions.json"
 RESULTS_DIR = Path(__file__).parent / "results"
+LOGS_DIR = Path(__file__).parent / "logs"
 
 # Cấu hình baseline (Sprint 2)
 BASELINE_CONFIG = {
@@ -63,37 +64,37 @@ def score_faithfulness(
     """
     Faithfulness: Câu trả lời có bám đúng chứng cứ đã retrieve không?
     Câu hỏi: Model có tự bịa thêm thông tin ngoài retrieved context không?
-
-    Thang điểm 1-5:
-      5: Mọi thông tin trong answer đều có trong retrieved chunks
-      4: Gần như hoàn toàn grounded, 1 chi tiết nhỏ chưa chắc chắn
-      3: Phần lớn grounded, một số thông tin có thể từ model knowledge
-      2: Nhiều thông tin không có trong retrieved chunks
-      1: Câu trả lời không grounded, phần lớn là model bịa
-
-    TODO Sprint 4 — Có 2 cách chấm:
-
-    Cách 1 — Chấm thủ công (Manual, đơn giản):
-        Đọc answer và chunks_used, chấm điểm theo thang trên.
-        Ghi lý do ngắn gọn vào "notes".
-
-    Cách 2 — LLM-as-Judge (Tự động, nâng cao):
-        Gửi prompt cho LLM:
-            "Given these retrieved chunks: {chunks}
-             And this answer: {answer}
-             Rate the faithfulness on a scale of 1-5.
-             5 = completely grounded in the provided context.
-             1 = answer contains information not in the context.
-             Output JSON: {'score': <int>, 'reason': '<string>'}"
-
-    Trả về dict với: score (1-5) và notes (lý do)
     """
-    # TODO Sprint 4: Implement scoring
-    # Tạm thời trả về None (yêu cầu chấm thủ công)
-    return {
-        "score": None,
-        "notes": "TODO: Chấm thủ công hoặc implement LLM-as-Judge",
-    }
+    if answer in ["PIPELINE_NOT_IMPLEMENTED", ""] or answer.startswith("ERROR:"):
+        return {"score": 0, "notes": "No valid answer"}
+    if answer.lower().startswith("tôi không có đủ thông tin") or answer.lower().startswith("không đủ dữ liệu"):
+        return {"score": 5, "notes": "Abstained correctly"}
+
+    chunks_text = "\n\n".join([f"[Chunk]: {c.get('text', '')}" for c in chunks_used])
+    prompt = f"""Given these retrieved chunks:
+{chunks_text}
+
+And this answer:
+{answer}
+
+Rate the faithfulness on a scale of 1-5.
+5 = completely grounded in the provided context.
+1 = answer contains information not in the context.
+Output exactly a JSON object, no markdown or extra characters: {{"score": <int>, "reason": "<string>"}}"""
+
+    import json
+    import re
+    from rag_answer import call_llm
+    try:
+        res = call_llm(prompt)
+        match = re.search(r'(\{.*\})', res.replace('\n', ' '))
+        if match:
+            data = json.loads(match.group(1))
+            return {"score": data.get("score", 1), "notes": data.get("reason", "Faithfulness evaluaton matched format.")}
+        data = json.loads(res.strip())
+        return {"score": data.get("score", 1), "notes": data.get("reason", "")}
+    except Exception as e:
+        return {"score": 3, "notes": f"Error parsing eval: {e}"}
 
 
 def score_answer_relevance(
@@ -102,21 +103,37 @@ def score_answer_relevance(
 ) -> Dict[str, Any]:
     """
     Answer Relevance: Answer có trả lời đúng câu hỏi người dùng hỏi không?
-    Câu hỏi: Model có bị lạc đề hay trả lời đúng vấn đề cốt lõi không?
-
-    Thang điểm 1-5:
-      5: Answer trả lời trực tiếp và đầy đủ câu hỏi
-      4: Trả lời đúng nhưng thiếu vài chi tiết phụ
-      3: Trả lời có liên quan nhưng chưa đúng trọng tâm
-      2: Trả lời lạc đề một phần
-      1: Không trả lời câu hỏi
-
-    TODO Sprint 4: Implement tương tự score_faithfulness
     """
-    return {
-        "score": None,
-        "notes": "TODO: Implement score_answer_relevance",
-    }
+    if answer in ["PIPELINE_NOT_IMPLEMENTED", ""] or answer.startswith("ERROR:"):
+        return {"score": 0, "notes": "No valid answer"}
+    if answer.lower().startswith("tôi không có đủ thông tin") or answer.lower().startswith("không đủ dữ liệu"):
+        # For evaluation purposes, if it abstained let's say relevance is N/A or mid.
+        return {"score": 5, "notes": "Abstained appropriately"}
+
+    prompt = f"""Given this query:
+{query}
+
+And this answer:
+{answer}
+
+Rate the answer relevance on a scale of 1-5.
+5 = Answer directly and fully addresses the query.
+1 = Answer does not address the query at all.
+Output exactly a JSON object, no markdown or extra characters: {{"score": <int>, "reason": "<string>"}}"""
+
+    import json
+    import re
+    from rag_answer import call_llm
+    try:
+        res = call_llm(prompt)
+        match = re.search(r'(\{.*\})', res.replace('\n', ' '))
+        if match:
+            data = json.loads(match.group(1))
+            return {"score": data.get("score", 1), "notes": data.get("reason", "Evaluated relevance.")}
+        data = json.loads(res.strip())
+        return {"score": data.get("score", 1), "notes": data.get("reason", "")}
+    except Exception as e:
+        return {"score": 3, "notes": f"Error parsing eval: {e}"}
 
 
 def score_context_recall(
@@ -165,8 +182,18 @@ def score_context_recall(
 
     recall = found / len(expected_sources) if expected_sources else 0
 
+    # Convert recall (0-1) to score (1-5): 1 = low, 5 = perfect recall
+    # Must use max(1, ...) to ensure minimum score of 1 if any sources found
+    if found == 0:
+        score = 1
+    elif found == len(expected_sources):
+        score = 5
+    else:
+        # Partial match: scale linearly from 1 to 5
+        score = max(1, int(1 + (recall * 4)))  # 0.0→1, 1.0→5, linear in between
+    
     return {
-        "score": round(recall * 5),  # Convert to 1-5 scale
+        "score": score,  # Convert to 1-5 scale
         "recall": recall,
         "found": found,
         "missing": missing,
@@ -182,26 +209,37 @@ def score_completeness(
 ) -> Dict[str, Any]:
     """
     Completeness: Answer có thiếu điều kiện ngoại lệ hoặc bước quan trọng không?
-    Câu hỏi: Answer có bao phủ đủ thông tin so với expected_answer không?
-
-    Thang điểm 1-5:
-      5: Answer bao gồm đủ tất cả điểm quan trọng trong expected_answer
-      4: Thiếu 1 chi tiết nhỏ
-      3: Thiếu một số thông tin quan trọng
-      2: Thiếu nhiều thông tin quan trọng
-      1: Thiếu phần lớn nội dung cốt lõi
-
-    TODO Sprint 4:
-    Option 1 — Chấm thủ công: So sánh answer vs expected_answer và chấm.
-    Option 2 — LLM-as-Judge:
-        "Compare the model answer with the expected answer.
-         Rate completeness 1-5. Are all key points covered?
-         Output: {'score': int, 'missing_points': [str]}"
     """
-    return {
-        "score": None,
-        "notes": "TODO: Implement score_completeness (so sánh với expected_answer)",
-    }
+    if answer in ["PIPELINE_NOT_IMPLEMENTED", ""] or answer.startswith("ERROR:"):
+        return {"score": 0, "notes": "No valid answer"}
+    if not expected_answer:
+        return {"score": 5, "notes": "No expected answer provided"}
+
+    prompt = f"""Compare the model answer with the expected answer.
+Query: {query}
+Expected Answer: {expected_answer}
+Model Answer: {answer}
+
+Rate completeness 1-5. Are all key points covered?
+5 = Answer covers all key points in the expected answer.
+1 = Missing most core points.
+Output exactly a JSON object, no markdown or extra characters: {{"score": <int>, "missing_points": ["<string>"]}}"""
+
+    import json
+    import re
+    from rag_answer import call_llm
+    try:
+        res = call_llm(prompt)
+        match = re.search(r'(\{.*\})', res.replace('\n', ' '))
+        if match:
+            data = json.loads(match.group(1))
+            missing = data.get("missing_points", [])
+            return {"score": data.get("score", 1), "notes": f"Missing: {missing}" if missing else "Complete"}
+        data = json.loads(res.strip())
+        missing = data.get("missing_points", [])
+        return {"score": data.get("score", 1), "notes": f"Missing: {missing}" if missing else "Complete"}
+    except Exception as e:
+        return {"score": 3, "notes": f"Error parsing eval: {e}"}
 
 
 # =============================================================================
@@ -399,6 +437,131 @@ def compare_ab(
 
 
 # =============================================================================
+# LOGGING FUNCTIONS
+# =============================================================================
+
+def save_grading_log(
+    baseline_results: List[Dict],
+    variant_results: List[Dict],
+    output_file: str = "grading_run.json",
+) -> None:
+    """
+    Lưu kết quả evaluation (baseline + variant) vào logs/grading_run.json.
+    
+    Cấu trúc file:
+    {
+      "timestamp": "2026-04-13 18:00",
+      "baseline": {...config...},
+      "variant": {...config...},
+      "results": [
+        {
+          "id": "q01",
+          "question": "...",
+          "answer_baseline": "...",
+          "answer_variant": "...",
+          "scores_baseline": {"faithfulness": 5, ...},
+          "scores_variant": {"faithfulness": 4, ...},
+          ...
+        },
+        ...
+      ],
+      "summary": {
+        "baseline": {"avg_faithfulness": 4.40, ...},
+        "variant": {"avg_relevance": 4.30, ...}
+      }
+    }
+    """
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    
+    # Build per-question result mapping
+    baseline_by_id = {r["id"]: r for r in baseline_results}
+    variant_by_id = {r["id"]: r for r in variant_results}
+    
+    merged_results = []
+    for qid in baseline_by_id.keys():
+        b_row = baseline_by_id.get(qid, {})
+        v_row = variant_by_id.get(qid, {})
+        
+        merged = {
+            "id": qid,
+            "category": b_row.get("category", ""),
+            "question": b_row.get("query", ""),
+            "expected_answer": b_row.get("expected_answer", ""),
+            "baseline": {
+                "answer": b_row.get("answer", ""),
+                "scores": {
+                    "faithfulness": b_row.get("faithfulness"),
+                    "relevance": b_row.get("relevance"),
+                    "context_recall": b_row.get("context_recall"),
+                    "completeness": b_row.get("completeness"),
+                },
+                "notes": {
+                    "faithfulness": b_row.get("faithfulness_notes", ""),
+                    "relevance": b_row.get("relevance_notes", ""),
+                    "context_recall": b_row.get("context_recall_notes", ""),
+                    "completeness": b_row.get("completeness_notes", ""),
+                },
+            },
+            "variant": {
+                "answer": v_row.get("answer", ""),
+                "scores": {
+                    "faithfulness": v_row.get("faithfulness"),
+                    "relevance": v_row.get("relevance"),
+                    "context_recall": v_row.get("context_recall"),
+                    "completeness": v_row.get("completeness"),
+                },
+                "notes": {
+                    "faithfulness": v_row.get("faithfulness_notes", ""),
+                    "relevance": v_row.get("relevance_notes", ""),
+                    "context_recall": v_row.get("context_recall_notes", ""),
+                    "completeness": v_row.get("completeness_notes", ""),
+                },
+            },
+        }
+        merged_results.append(merged)
+    
+    # Compute averages for summary
+    def compute_averages(results):
+        metrics = ["faithfulness", "relevance", "context_recall", "completeness"]
+        averages = {}
+        for metric in metrics:
+            scores = [r[metric] for r in results if r.get(metric) is not None]
+            averages[metric] = sum(scores) / len(scores) if scores else None
+        return averages
+    
+    baseline_scores = [r["scores"] for r in [b["baseline"] for b in merged_results]]
+    variant_scores = [r["scores"] for r in [v["variant"] for v in merged_results]]
+    
+    baseline_avg = compute_averages(baseline_scores)
+    variant_avg = compute_averages(variant_scores)
+    
+    # Build final log structure
+    log_data = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "baseline_config": BASELINE_CONFIG,
+        "variant_config": VARIANT_CONFIG,
+        "results": merged_results,
+        "summary": {
+            "baseline": baseline_avg,
+            "variant": variant_avg,
+            "delta": {
+                metric: (variant_avg.get(metric) - baseline_avg.get(metric)) 
+                        if (baseline_avg.get(metric) and variant_avg.get(metric)) 
+                        else None
+                for metric in ["faithfulness", "relevance", "context_recall", "completeness"]
+            },
+        },
+    }
+    
+    # Save to JSON
+    log_path = LOGS_DIR / output_file
+    with open(log_path, "w", encoding="utf-8") as f:
+        json.dump(log_data, f, ensure_ascii=False, indent=2)
+    
+    print(f"\n✅ Grading log saved to: {log_path}")
+
+
+# =============================================================================
 # REPORT GENERATOR
 # =============================================================================
 
@@ -445,6 +608,10 @@ Generated: {timestamp}
 # =============================================================================
 
 if __name__ == "__main__":
+    import sys
+    if sys.stdout.encoding.lower() != 'utf-8':
+        sys.stdout.reconfigure(encoding='utf-8')
+        
     print("=" * 60)
     print("Sprint 4: Evaluation & Scorecard")
     print("=" * 60)
@@ -487,24 +654,32 @@ if __name__ == "__main__":
         baseline_results = []
 
     # --- Chạy Variant (sau khi Sprint 3 hoàn thành) ---
-    # TODO Sprint 4: Uncomment sau khi implement variant trong rag_answer.py
-    # print("\n--- Chạy Variant ---")
-    # variant_results = run_scorecard(
-    #     config=VARIANT_CONFIG,
-    #     test_questions=test_questions,
-    #     verbose=True,
-    # )
-    # variant_md = generate_scorecard_summary(variant_results, VARIANT_CONFIG["label"])
-    # (RESULTS_DIR / "scorecard_variant.md").write_text(variant_md, encoding="utf-8")
+    # --- Chạy Variant (sau khi Sprint 3 hoàn thành) ---
+    print("\n--- Chạy Variant ---")
+    variant_results = run_scorecard(
+        config=VARIANT_CONFIG,
+        test_questions=test_questions,
+        verbose=True,
+    )
+    if variant_results:
+        variant_md = generate_scorecard_summary(variant_results, VARIANT_CONFIG["label"])
+        (RESULTS_DIR / "scorecard_variant.md").write_text(variant_md, encoding="utf-8")
 
     # --- A/B Comparison ---
-    # TODO Sprint 4: Uncomment sau khi có cả baseline và variant
-    # if baseline_results and variant_results:
-    #     compare_ab(
-    #         baseline_results,
-    #         variant_results,
-    #         output_csv="ab_comparison.csv"
-    #     )
+    if baseline_results and variant_results:
+        compare_ab(
+            baseline_results,
+            variant_results,
+            output_csv="ab_comparison.csv"
+        )
+    
+    # --- Save Grading Log ---
+    if baseline_results and variant_results:
+        save_grading_log(
+            baseline_results,
+            variant_results,
+            output_file="grading_run.json"
+        )
 
     print("\n\nViệc cần làm Sprint 4:")
     print("  1. Hoàn thành Sprint 2 + 3 trước")

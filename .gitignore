@@ -1,3 +1,2 @@
-.env
-venv/
+.envcd
 __pycache__/
